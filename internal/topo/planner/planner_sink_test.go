@@ -795,3 +795,71 @@ func TestSinkNamesConflictWithUpstreamNodes(t *testing.T) {
 		})
 	}
 }
+
+// mockTupleProviderSink is a bytes sink that collects tuples when asTuple is
+// set by Provision, like the parquet file sink.
+type mockTupleProviderSink struct {
+	asTuple bool
+}
+
+func (m *mockTupleProviderSink) Provision(_ api.StreamContext, props map[string]any) error {
+	m.asTuple, _ = props["asTuple"].(bool)
+	return nil
+}
+
+func (m *mockTupleProviderSink) Connect(api.StreamContext, api.StatusChangeHandler) error {
+	return nil
+}
+
+func (m *mockTupleProviderSink) Close(api.StreamContext) error { return nil }
+
+func (m *mockTupleProviderSink) Collect(api.StreamContext, api.RawTuple) error { return nil }
+
+func (m *mockTupleProviderSink) AsTupleCollector() (api.TupleCollector, bool) {
+	if m.asTuple {
+		return &mockTupleCollector{mockTupleProviderSink: m}, true
+	}
+	return nil, false
+}
+
+type mockTupleCollector struct {
+	*mockTupleProviderSink
+}
+
+func (m *mockTupleCollector) Collect(api.StreamContext, api.MessageTuple) error { return nil }
+
+func (m *mockTupleCollector) CollectList(api.StreamContext, api.MessageTupleList) error {
+	return nil
+}
+
+func TestSinkPlan_TupleCollectorProvider(t *testing.T) {
+	modules.RegisterSink("mock_tuple_provider", func() api.Sink {
+		return &mockTupleProviderSink{}
+	})
+	for _, tt := range []struct {
+		name       string
+		asTuple    bool
+		withEncode bool
+	}{
+		{name: "bytes", asTuple: false, withEncode: true},
+		{name: "tuples", asTuple: true, withEncode: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rule := &def.Rule{Id: "test_tuple_provider", Options: defaultOption}
+			tp, err := topo.NewWithNameAndOptions("test_tuple_provider_"+tt.name, rule.Options)
+			require.NoError(t, err)
+			props := map[string]any{"asTuple": tt.asTuple}
+			comp, err := SinkToComp(tp, "mock_tuple_provider", "sink_mock", props, rule, 1, nil)
+			require.NoError(t, err)
+			hasEncode := false
+			for _, n := range comp.Nodes() {
+				if _, ok := n.(*node.EncodeOp); ok {
+					hasEncode = true
+				}
+			}
+			require.Equal(t, tt.withEncode, hasEncode)
+		})
+	}
+	s := &mockTupleProviderSink{asTuple: true}
+	require.IsType(t, &mockTupleCollector{}, resolveCollector(s))
+}

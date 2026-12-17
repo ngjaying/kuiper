@@ -60,6 +60,11 @@ type fileSink struct {
 	fws      map[string]*fileWriter
 	rollHook modules.RollHook
 	headers  string
+	// props are passed to the converter of the parquet file type.
+	props map[string]any
+	// convs keeps the parquet converter of each path across rolls, so every
+	// file of a path shares the schema inferred from its first record.
+	convs map[string]message.StreamConvertWriter
 }
 
 func (m *fileSink) Provision(ctx api.StreamContext, props map[string]interface{}) error {
@@ -100,8 +105,21 @@ func (m *fileSink) Provision(ctx api.StreamContext, props map[string]interface{}
 	if _, err := filex.ValidateFilePath(c.Path); err != nil {
 		return err
 	}
-	if c.FileType != JSON_TYPE && c.FileType != CSV_TYPE && c.FileType != LINES_TYPE {
-		return fmt.Errorf("fileType must be one of json, csv or lines")
+	if _, ok := fileTypes[c.FileType]; !ok {
+		return fmt.Errorf("fileType must be one of json, csv, lines or parquet")
+	}
+	if c.FileType == PARQUET_TYPE {
+		if c.Format != message.FormatParquet {
+			return fmt.Errorf("format must be parquet when fileType is parquet")
+		}
+		// Records are written by the parquet converter in the sink, so the
+		// output of a data template, already encoded, cannot be written.
+		if dt, ok := props["dataTemplate"].(string); ok && dt != "" {
+			return fmt.Errorf("dataTemplate is not supported when fileType is parquet")
+		}
+		if _, err := newStreamConverter(ctx, props); err != nil {
+			return err
+		}
 	}
 	if c.FileType == CSV_TYPE {
 		if c.Format != message.FormatDelimited {
@@ -129,6 +147,8 @@ func (m *fileSink) Provision(ctx api.StreamContext, props map[string]interface{}
 	}
 	m.c = c
 	m.fws = make(map[string]*fileWriter)
+	m.props = props
+	m.convs = make(map[string]message.StreamConvertWriter)
 	return nil
 }
 
@@ -170,9 +190,8 @@ func (m *fileSink) Connect(ctx api.StreamContext, sch api.StatusChangeHandler) e
 	return nil
 }
 
-func (m *fileSink) Collect(ctx api.StreamContext, tuple api.RawTuple) error {
-	item := tuple.Raw()
-	ctx.GetLogger().Debugf("file sink receive %s", item)
+// filePath renders the path of the file to write the tuple to.
+func (m *fileSink) filePath(ctx api.StreamContext, tuple any) (string, error) {
 	fn := m.c.Path
 	if dp, ok := tuple.(api.HasDynamicProps); ok {
 		t, transformed := dp.DynamicProps(fn)
@@ -184,10 +203,19 @@ func (m *fileSink) Collect(ctx api.StreamContext, tuple api.RawTuple) error {
 	// could otherwise inject ../ or absolute paths at runtime.
 	absFn, err := filex.ValidateFilePath(fn)
 	if err != nil {
+		return "", err
+	}
+	ctx.GetLogger().Debugf("writing to file path %s", absFn)
+	return absFn, nil
+}
+
+func (m *fileSink) Collect(ctx api.StreamContext, tuple api.RawTuple) error {
+	item := tuple.Raw()
+	ctx.GetLogger().Debugf("file sink receive %s", item)
+	fn, err := m.filePath(ctx, tuple)
+	if err != nil {
 		return err
 	}
-	fn = absFn
-	ctx.GetLogger().Debugf("writing to file path %s", fn)
 	fw, item, err := m.GetFws(ctx, fn, item)
 	if err != nil {
 		return err
@@ -267,6 +295,11 @@ func (m *fileSink) roll(ctx api.StreamContext, k string, v *fileWriter) error {
 func (m *fileSink) GetFws(ctx api.StreamContext, fn string, item []byte) (*fileWriter, []byte, error) {
 	m.mux.Lock()
 	defer m.mux.Unlock()
+	return m.getFws(ctx, fn, item)
+}
+
+// getFws is GetFws for callers that hold the lock.
+func (m *fileSink) getFws(ctx api.StreamContext, fn string, item []byte) (*fileWriter, []byte, error) {
 	if m.c.FileType == CSV_TYPE && m.c.HasHeader && m.headers == "" {
 		if len(m.c.Fields) > 0 {
 			m.headers = strings.Join(m.c.Fields, m.c.Delimiter)
@@ -306,7 +339,18 @@ func (m *fileSink) GetFws(ctx api.StreamContext, fn string, item []byte) (*fileW
 			nfn = filepath.Join(fileDir, newFile)
 		}
 
-		fws, e = m.createFileWriter(ctx, nfn, m.c.FileType, m.headers, m.c.Compression, m.c.Encryption)
+		var conv message.StreamConvertWriter
+		if m.c.FileType == PARQUET_TYPE {
+			conv = m.convs[fn]
+			if conv == nil {
+				conv, e = newStreamConverter(ctx, m.props)
+				if e != nil {
+					return nil, item, e
+				}
+				m.convs[fn] = conv
+			}
+		}
+		fws, e = m.createFileWriter(ctx, nfn, m.c.FileType, m.headers, m.c.Compression, m.c.Encryption, conv)
 		if e != nil {
 			return nil, item, e
 		}
@@ -315,11 +359,87 @@ func (m *fileSink) GetFws(ctx api.StreamContext, fn string, item []byte) (*fileW
 	return fws, item, nil
 }
 
+// newStreamConverter creates the parquet converter that writes records
+// directly to a file. It is only registered with the parquet build tag.
+func newStreamConverter(ctx api.StreamContext, props map[string]any) (message.StreamConvertWriter, error) {
+	provider, ok := modules.ConvertWriters[message.FormatParquet]
+	if !ok {
+		return nil, fmt.Errorf("fileType parquet is not supported in this build, build with the parquet tag")
+	}
+	cw, err := provider(ctx, "", nil, props)
+	if err != nil {
+		return nil, err
+	}
+	sw, ok := cw.(message.StreamConvertWriter)
+	if !ok {
+		return nil, fmt.Errorf("format parquet cannot write to a file directly")
+	}
+	return sw, nil
+}
+
+// AsTupleCollector plans the parquet file type as a tuple sink, so records keep
+// their types until the parquet converter writes them to the file.
+func (m *fileSink) AsTupleCollector() (api.TupleCollector, bool) {
+	if m.c != nil && m.c.FileType == PARQUET_TYPE {
+		return &tupleFileSink{fileSink: m}, true
+	}
+	return nil, false
+}
+
+// tupleFileSink is the file sink for file types whose converter writes the
+// records to the file, such as parquet. It shares the paths, files and rolling
+// of the wrapped fileSink and only provides the tuple Collect methods.
+type tupleFileSink struct {
+	*fileSink
+}
+
+func (t *tupleFileSink) Collect(ctx api.StreamContext, item api.MessageTuple) error {
+	return t.collectRecords(ctx, item, item.ToMap())
+}
+
+func (t *tupleFileSink) CollectList(ctx api.StreamContext, items api.MessageTupleList) error {
+	return t.collectRecords(ctx, items, items.ToMaps())
+}
+
+func (t *tupleFileSink) collectRecords(ctx api.StreamContext, item any, records any) error {
+	fn, err := t.filePath(ctx, item)
+	if err != nil {
+		return err
+	}
+	// Hold the lock from lookup to write so the rolling ticker cannot close the
+	// file in between.
+	t.mux.Lock()
+	defer t.mux.Unlock()
+	fw, _, err := t.getFws(ctx, fn, nil)
+	if err != nil {
+		return err
+	}
+	if err := fw.Conv.Write(ctx, records); err != nil {
+		return err
+	}
+	fw.Written = true
+	if t.c.RollingCount > 0 {
+		fw.Count++
+		if fw.Count >= t.c.RollingCount {
+			return t.roll(ctx, fn, fw)
+		}
+	}
+	if t.c.RollingSize > 0 {
+		fw.Size = fw.counter.n
+		if fw.Size >= t.c.RollingSize {
+			return t.roll(ctx, fn, fw)
+		}
+	}
+	return nil
+}
+
 func GetSink() api.Sink {
 	return &fileSink{}
 }
 
 var (
-	_ api.BytesCollector = &fileSink{}
-	_ model.StreamWriter = &fileSink{}
+	_ api.BytesCollector           = &fileSink{}
+	_ model.StreamWriter           = &fileSink{}
+	_ model.TupleCollectorProvider = &fileSink{}
+	_ api.TupleCollector           = &tupleFileSink{}
 )

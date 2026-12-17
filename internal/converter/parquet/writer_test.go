@@ -193,3 +193,122 @@ func TestUnsupportedInput(t *testing.T) {
 	_, err := p.Decode(ctx, nil)
 	require.ErrorContains(t, err, "only supports encoding")
 }
+
+func TestStreamToWriter(t *testing.T) {
+	ctx := mockContext.NewMockContext("test", "parquet")
+	p, err := NewWriter(ctx, map[string]any{"maxRowsPerRowGroup": 2})
+	require.NoError(t, err)
+	dest := &bytes.Buffer{}
+	require.NoError(t, p.NewWithWriter(ctx, dest))
+	require.NoError(t, p.Write(ctx, map[string]any{"id": int64(1)}))
+	// The header and rows stay buffered until the row group is full.
+	require.Zero(t, dest.Len())
+	require.NoError(t, p.Write(ctx, map[string]any{"id": int64(2)}))
+	written := dest.Len()
+	require.Positive(t, written, "a full row group is written to the destination")
+	require.NoError(t, p.Write(ctx, []map[string]any{{"id": int64(3)}}))
+	content, err := p.Flush(ctx)
+	require.NoError(t, err)
+	require.Nil(t, content, "an external destination receives the footer, no bytes are returned")
+	require.Greater(t, dest.Len(), written)
+	require.Equal(t, []map[string]any{{"id": int64(1)}, {"id": int64(2)}, {"id": int64(3)}}, readParquetRows(t, dest.Bytes()))
+
+	file, err := parquet.OpenFile(bytes.NewReader(dest.Bytes()), int64(dest.Len()))
+	require.NoError(t, err)
+	require.Len(t, file.RowGroups(), 2)
+}
+
+func TestSchemaKeptAcrossContainers(t *testing.T) {
+	ctx := mockContext.NewMockContext("test", "parquet")
+	p, err := NewWriter(ctx, nil)
+	require.NoError(t, err)
+	first := &bytes.Buffer{}
+	require.NoError(t, p.NewWithWriter(ctx, first))
+	require.NoError(t, p.Write(ctx, map[string]any{"id": int64(1), "name": "a"}))
+	_, err = p.Flush(ctx)
+	require.NoError(t, err)
+
+	second := &bytes.Buffer{}
+	require.NoError(t, p.NewWithWriter(ctx, second))
+	require.ErrorContains(t, p.Write(ctx, map[string]any{"id": "x"}), "field id: expect int64 but got string")
+	require.NoError(t, p.Write(ctx, map[string]any{"name": "b"}))
+	_, err = p.Flush(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []map[string]any{{"id": nil, "name": "b"}}, readParquetRows(t, second.Bytes()))
+}
+
+func TestSchemaCheck(t *testing.T) {
+	ctx := mockContext.NewMockContext("test", "parquet")
+	first := map[string]any{
+		"i":      int64(1),
+		"f":      1.5,
+		"s":      "a",
+		"b":      true,
+		"l":      []any{int64(1)},
+		"nested": map[string]any{"x": "y"},
+	}
+	for _, tt := range []struct {
+		name     string
+		record   map[string]any
+		expected map[string]any
+		err      string
+	}{
+		{"int to double", map[string]any{"f": 2}, map[string]any{"f": 2.0}, ""},
+		{"integral float to int64", map[string]any{"i": 3.0}, map[string]any{"i": int64(3)}, ""},
+		{"go int", map[string]any{"i": 4}, map[string]any{"i": int64(4)}, ""},
+		{"null values", map[string]any{"i": nil, "zz": nil}, map[string]any{}, ""},
+		{"fractional float to int64", map[string]any{"i": 3.5}, nil, "field i: expect int64 but got float64"},
+		{"string to bool", map[string]any{"b": "true"}, nil, "field b: expect boolean but got string"},
+		{"extra field", map[string]any{"zz": 1}, nil, "field zz is not in the parquet schema"},
+		{"nested extra field", map[string]any{"nested": map[string]any{"zz": 1}}, nil, "field nested.zz is not in the parquet schema"},
+		{"list element", map[string]any{"l": []any{"a"}}, nil, "field l[0]: expect int64 but got string"},
+		{"null list element", map[string]any{"l": []any{nil}}, nil, "field l[0]: null list elements are not supported"},
+		{"not a list", map[string]any{"l": int64(1)}, nil, "field l: expect list but got int64"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := inferSchema(first)
+			require.NoError(t, err)
+			actual, err := s.check(tt.record)
+			if tt.err != "" {
+				require.EqualError(t, err, tt.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, actual)
+		})
+	}
+
+	// A failed record in a list leaves the container untouched.
+	p, err := NewWriter(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.New(ctx))
+	require.NoError(t, p.Write(ctx, map[string]any{"id": int64(1)}))
+	require.Error(t, p.Write(ctx, []map[string]any{{"id": int64(2)}, {"id": "x"}}))
+	content, err := p.Flush(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []map[string]any{{"id": int64(1)}}, readParquetRows(t, content))
+}
+
+func TestInferSkipsNulls(t *testing.T) {
+	s, err := inferSchema(map[string]any{"id": int64(1), "missing": nil, "empty": map[string]any{}, "list": []any{nil, "a"}})
+	require.NoError(t, err)
+	require.Len(t, s.root.fields, 2)
+	require.Equal(t, kindString, s.root.fields["list"].elem.kind)
+	_, err = inferSchema(map[string]any{"missing": nil})
+	require.ErrorContains(t, err, "without non-null values")
+}
+
+func TestNewWriterProps(t *testing.T) {
+	ctx := mockContext.NewMockContext("test", "parquet")
+	p, err := NewWriter(ctx, map[string]any{"maxRowsPerRowGroup": 5})
+	require.NoError(t, err)
+	require.Equal(t, int64(5), p.maxRows)
+	p, err = NewWriter(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxRowsPerRowGroup, p.maxRows)
+	for _, v := range []any{0, -1, "x"} {
+		_, err = NewWriter(ctx, map[string]any{"maxRowsPerRowGroup": v})
+		require.ErrorContains(t, err, "maxRowsPerRowGroup must be a positive integer")
+	}
+	require.Error(t, p.NewWithWriter(ctx, nil))
+}

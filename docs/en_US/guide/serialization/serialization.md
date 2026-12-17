@@ -49,24 +49,33 @@ When encoding, each record is written as a JSON object on its own line. A list o
 
 ### Parquet
 
-The `parquet` format encodes structured sink output as a complete Apache Parquet payload. It is available with the
-`parquet` or `full` build tag. It supports encoding only; for reading Parquet files, use the file source with
-`fileType: parquet`.
+The `parquet` format encodes structured sink output as Apache Parquet. It is available with the `parquet` or `full`
+build tag. It supports encoding only; for reading Parquet files, use the file source with `fileType: parquet`.
 
-A single record or a list of records is encoded as one Parquet file. When sink batching is enabled, records are
-accumulated through the format writer and each completed batch produces one Parquet file. A sink that accepts binary
-payloads can use `"format": "parquet"`; each payload must be stored or consumed as a separate file.
+To write Parquet files, use the [file sink](../sinks/builtin/file.md#file-types) with `fileType: parquet`. The file
+sink writes the records directly to each file and finalizes the file when it rolls. Other sinks that accept binary
+payloads can use `"format": "parquet"`: a single record, a list of records or a completed batch is encoded as one
+complete Parquet file, and each payload must be stored or consumed as a separate file. Do not append several payloads
+to one file: concatenated Parquet files do not form one valid Parquet file.
 
-The schema is inferred from the first non-empty record in each payload. Supported values are strings, `int64`,
-`float64` (stored as DOUBLE), booleans, nested objects and `[]any` lists. List element types are inferred from the first
-element; an empty list uses a string element type. An initial null value cannot provide a type. Records in a payload
-must use consistent fields and types. Field names containing commas, equals signs, backslashes, double quotes or
-control characters are not supported. Empty records are skipped, and empty input produces no payload.
+The schema is inferred from the first record that has non-null values, and every following record and payload of the
+sink uses it. Supported values are strings, integers (stored as INT64), floats (stored as DOUBLE), booleans, nested
+objects and `[]any` lists. List element types are inferred from the first non-null element; an empty list uses a string
+element type. Fields that are null in the first record cannot provide a type and are left out of the schema.
 
-This implementation buffers the complete encoded payload in memory. Configure bounded batches according to the memory
-available on the device. It does not yet integrate the format writer lifecycle with file sink rolling. Do not append
-several generated payloads to one file: concatenated Parquet files do not form one valid Parquet file. Explicit schemas,
-direct streaming to file writers and file rolling integration are follow-up work.
+Every column is optional, so a record may omit fields or set them to null. Each record is checked against the schema
+before it is written, and a record that does not match is rejected with an error:
+
+- A value of a different type is rejected. Numbers are converted when no precision is lost: integers are written to
+  DOUBLE columns, and floats without a fractional part to INT64 columns.
+- A field that is not in the schema is rejected, unless its value is null.
+- A null element in a list is rejected.
+
+When a list of records is written, the whole list is rejected if any record does not match. Empty records are skipped,
+and empty input produces no payload.
+
+Rows are buffered in memory and written as a row group every `maxRowsPerRowGroup` rows, 10000 by default. Lower it to
+reduce the memory used on constrained devices. Set it as a sink property.
 
 ### Format Extension
 

@@ -14,7 +14,7 @@ global configuration. Relative paths are resolved against the data directory.
 | Property name      | Optional | Description                                                                                                                                                                                                                                                        |
 |--------------------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | path               | false    | The file path for saving the result, such as `/tmp/result.txt`. Support to use template for dynamic file name, please check [dynamic properties](../overview.md#dynamic-properties) for detail.                                                                    |
-| fileType           | true     | The type of the file, could be json, csv or lines. Default value is lines. Please check [file types](#file-types) for detail.                                                                                                                                      |
+| fileType           | true     | The type of the file, could be json, csv, lines or parquet. Default value is lines. Please check [file types](#file-types) for detail.                                                                                                                             |
 | hasHeader          | true     | Whether to produce the header line. Currently, it is only effective for csv file type. Deduce the header from the first data and sort the keys alphabetically.                                                                                                     |
 | rollingInterval    | true     | One of the property to set the [rolling strategy](#rolling-strategy). The minimum time interval in millisecond to roll to a new file. The frequency at which this is checked is controlled by the checkInterval.                                                   |
 | checkInterval      | true     | One of the property to set the [rolling strategy](#rolling-strategy). The interval in millisecond for checking time based rolling policies. This controls the frequency to check whether a part file should rollover.                                              |
@@ -23,6 +23,7 @@ global configuration. Relative paths are resolved against the data directory.
 | compression        | true     | Compress the payload with the specified compression method. Support  `gzip`, `zstd` method now.                                                                                                                                                                    |
 | rollingHook        | true     | Defines the action after rolling, which will be executed after the file executes rolling |
 | rollingHookProps   | true     | Defines the properties required for the action after rolling, which is used to define the configuration required when the file executes rollingHook |
+| maxRowsPerRowGroup | true     | Only for the parquet file type. The maximum number of rows buffered in memory before they are written to the file as a row group. Default value is 10000. |
 
 Other common sink properties are supported. Please refer to
 the [sink common properties](../overview.md#common-properties) for more information.
@@ -41,6 +42,13 @@ The file sink can write data into different file types, such as:
   set the format to json.
 - csv: This type writes comma-separated csv files. You can also use custom separators. To use this file type, set the
   format to delimited.
+- parquet: This type writes Apache Parquet files. To use this file type, set the format to parquet. It is available
+  with the `parquet` or `full` build tag. The records are written directly to the file in row groups of
+  `maxRowsPerRowGroup` rows, and the Parquet footer is written when the file rolls or the rule stops, so a file is only
+  readable after it is closed. The schema is inferred from the first record and checked for every record, see the
+  [parquet format](../../serialization/serialization.md#parquet) for details. The `dataTemplate` property is not
+  supported. With `rollingSize`, the size counts the row groups already written, so a file may exceed it by up to one
+  row group. If compression is set, the whole Parquet file is compressed.
 
 ### Rolling Strategy
 
@@ -80,6 +88,25 @@ every 5 seconds.
         "checkInterval": 5000,
         "fileType": "lines",
         "format": "json"
+      }
+    }
+  ]
+}
+```
+
+Below is a sample to save the result into Parquet files, rolling to a new file every 10000 messages.
+
+```json
+{
+  "sql": "SELECT * from demo where temperature>50",
+  "actions": [
+    {
+      "file": {
+        "path": "result.parquet",
+        "fileType": "parquet",
+        "format": "parquet",
+        "rollingCount": 10000,
+        "rollingNamePattern": "suffix"
       }
     }
   ]

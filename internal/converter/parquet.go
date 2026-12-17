@@ -26,10 +26,10 @@ import (
 )
 
 func init() {
-	modules.RegisterConverter(message.FormatParquet, func(_ api.StreamContext, _ string, _ map[string]*ast.JsonStreamField, _ map[string]any) (message.Converter, error) {
-		return &parquet.ParquetWriter{}, nil
+	modules.RegisterConverter(message.FormatParquet, func(ctx api.StreamContext, _ string, _ map[string]*ast.JsonStreamField, props map[string]any) (message.Converter, error) {
+		return parquet.NewWriter(ctx, props)
 	})
-	modules.RegisterWriterConverter(message.FormatParquet, func(_ api.StreamContext, _ string, _ map[string]*ast.JsonStreamField, _ map[string]any) (message.ConvertWriter, error) {
-		return &parquet.ParquetWriter{}, nil
+	modules.RegisterWriterConverter(message.FormatParquet, func(ctx api.StreamContext, _ string, _ map[string]*ast.JsonStreamField, props map[string]any) (message.ConvertWriter, error) {
+		return parquet.NewWriter(ctx, props)
 	})
 }
