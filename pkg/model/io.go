@@ -26,6 +26,14 @@ type StreamWriter interface {
 	CreateWriter(ctx api.StreamContext, currWriter io.Writer, compression string, encryption string) (io.Writer, error)
 }
 
+// TupleCollectorProvider is implemented by a bytes sink that collects tuples
+// instead for some configurations. The planner calls it after Provision and,
+// when ok is true, plans the returned collector as a tuple sink, so the sink
+// format is not encoded before the sink.
+type TupleCollectorProvider interface {
+	AsTupleCollector() (c api.TupleCollector, ok bool)
+}
+
 type StreamReader interface {
 	CreateWriter(ctx api.StreamContext, currWriter io.Writer, compression string, encryption string) (io.Writer, error)
 }

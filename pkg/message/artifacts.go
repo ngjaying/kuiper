@@ -15,6 +15,8 @@
 package message
 
 import (
+	"io"
+
 	"github.com/lf-edge/ekuiper/contract/v2/api"
 
 	"github.com/lf-edge/ekuiper/v2/pkg/ast"
@@ -49,6 +51,16 @@ type ConvertWriter interface {
 	// Flush returns the completed data. The returned bytes must remain valid
 	// after subsequent calls to New and Write.
 	Flush(ctx api.StreamContext) ([]byte, error)
+}
+
+// StreamConvertWriter is a ConvertWriter that can also write a container
+// directly to a destination, such as a file, instead of an internal buffer.
+type StreamConvertWriter interface {
+	ConvertWriter
+	// NewWithWriter starts a new container written to w. Write encodes data
+	// into w as the format's buffers fill, and Flush writes the remaining data
+	// and the trailer to w and returns no bytes. w is not closed.
+	NewWithWriter(ctx api.StreamContext, w io.Writer) error
 }
 
 // RawConvertWriter writes an item that has already been encoded, typically by

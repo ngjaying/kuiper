@@ -148,6 +148,7 @@ func SinkToComp(tp *topo.Topo, sinkType string, sinkName string, props map[strin
 	if err := s.Provision(tp.GetContext(), props); err != nil {
 		return nil, err
 	}
+	s = resolveCollector(s)
 	// Some sinks consume sink-specific properties before the common transform
 	// planning below. Keep the complete configuration for a possible resend
 	// sink, which must be provisioned exactly like the primary sink.
@@ -197,6 +198,7 @@ func SinkToComp(tp *topo.Topo, sinkType string, sinkName string, props map[strin
 		if err = s.Provision(tp.GetContext(), resendProps); err != nil {
 			return nil, err
 		}
+		s = resolveCollector(s)
 		tp.GetContext().GetLogger().Infof("provision sink %s with props %+v", sinkName, resendProps)
 
 		cacheOp, err := node.NewCacheOp(tp.GetContext(), fmt.Sprintf("%s_cache", sinkName), rule.Options, &commonConf.SinkConf)
@@ -221,6 +223,17 @@ func SinkToComp(tp *topo.Topo, sinkType string, sinkName string, props map[strin
 		result.nodes = append(result.nodes, snk)
 	}
 	return result, nil
+}
+
+// resolveCollector returns the tuple collector of a provisioned sink that
+// prefers to collect tuples, see model.TupleCollectorProvider.
+func resolveCollector(s api.Sink) api.Sink {
+	if p, ok := s.(model.TupleCollectorProvider); ok {
+		if c, ok := p.AsTupleCollector(); ok {
+			return c
+		}
+	}
+	return s
 }
 
 func findTemplateProps(props map[string]any) []string {

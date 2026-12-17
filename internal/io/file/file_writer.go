@@ -16,6 +16,7 @@ package file
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"github.com/lf-edge/ekuiper/v2/internal/conf"
 	"github.com/lf-edge/ekuiper/v2/internal/io/file/writer"
 	"github.com/lf-edge/ekuiper/v2/modules/encryptor"
+	"github.com/lf-edge/ekuiper/v2/pkg/message"
 	"github.com/lf-edge/ekuiper/v2/pkg/timex"
 )
 
@@ -40,11 +42,15 @@ type fileWriter struct {
 	Size       int64
 	Compress   string
 	fileBuffer *writer.BufioWrapWriter
+	// Conv writes the records of the parquet file type to Writer. It is
+	// finalized before Writer is closed.
+	Conv    message.StreamConvertWriter
+	counter *countingWriter
 	// Whether the file has written any data. It is only used to determine if new line is needed when writing data.
 	Written bool
 }
 
-func (m *fileSink) createFileWriter(ctx api.StreamContext, fn string, ft FileType, headers string, compressAlgorithm string, encryption string) (_ *fileWriter, ge error) {
+func (m *fileSink) createFileWriter(ctx api.StreamContext, fn string, ft FileType, headers string, compressAlgorithm string, encryption string, conv message.StreamConvertWriter) (_ *fileWriter, ge error) {
 	ctx.GetLogger().Infof("Create new file writer for %s", fn)
 	// fn is the canonical path validated by Collect.
 	fws := &fileWriter{Start: timex.GetNow()}
@@ -81,6 +87,8 @@ func (m *fileSink) createFileWriter(ctx api.StreamContext, fn string, ft FileTyp
 		fws.Hook = &csvWriterHooks{header: []byte(headers)}
 	case LINES_TYPE:
 		fws.Hook = linesHooks
+	case PARQUET_TYPE:
+		fws.Hook = parquetHooks
 	}
 
 	fws.fileBuffer = writer.NewBufioWrapWriter(bufio.NewWriter(f))
@@ -88,6 +96,15 @@ func (m *fileSink) createFileWriter(ctx api.StreamContext, fn string, ft FileTyp
 	fws.Writer, err = m.CreateWriter(ctx, currWriter, compressAlgorithm, encryption)
 	if err != nil {
 		return nil, err
+	}
+	if conv != nil {
+		// Count the encoded bytes for size based rolling. Rows buffered for
+		// the current row group are counted once the group is written.
+		fws.counter = &countingWriter{w: fws.Writer}
+		if err = conv.NewWithWriter(ctx, fws.counter); err != nil {
+			return nil, err
+		}
+		fws.Conv = conv
 	}
 	header := fws.Hook.Header()
 	_, err = fws.Writer.Write(header)
@@ -121,6 +138,15 @@ func (fw *fileWriter) Close(ctx api.StreamContext) error {
 	var err error
 	if fw.File != nil {
 		ctx.GetLogger().Debugf("File sync before close")
+		var convErr error
+		if fw.Conv != nil {
+			// Write the remaining rows and the parquet footer before closing the
+			// compress/encrypt writers and the file. A failure leaves an
+			// unreadable file, so report it after the file is closed.
+			if _, convErr = fw.Conv.Flush(ctx); convErr != nil {
+				ctx.GetLogger().Errorf("file sink fails to finalize %s with error %s.", fw.File.Name(), convErr)
+			}
+		}
 		_, e := fw.Writer.Write(fw.Hook.Footer())
 		if e != nil {
 			ctx.GetLogger().Errorf("file sink fails to write footer with error %s.", e)
@@ -143,7 +169,19 @@ func (fw *fileWriter) Close(ctx api.StreamContext) error {
 			ctx.GetLogger().Errorf("file sink fails to sync with error %s.", err)
 		}
 		ctx.GetLogger().Infof("Close file %s", fw.File.Name())
-		return fw.File.Close()
+		return errors.Join(convErr, fw.File.Close())
 	}
 	return nil
+}
+
+// countingWriter counts the bytes written through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }

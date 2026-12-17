@@ -54,6 +54,24 @@ func (l *linesWriterHooks) Footer() []byte {
 
 var linesHooks = &linesWriterHooks{}
 
+// parquetWriterHooks adds no framing: the parquet converter writes the whole
+// file layout, including its header and footer.
+type parquetWriterHooks struct{}
+
+func (p *parquetWriterHooks) Header() []byte {
+	return nil
+}
+
+func (p *parquetWriterHooks) Line() []byte {
+	return nil
+}
+
+func (p *parquetWriterHooks) Footer() []byte {
+	return nil
+}
+
+var parquetHooks = &parquetWriterHooks{}
+
 type csvWriterHooks struct {
 	header []byte
 }
